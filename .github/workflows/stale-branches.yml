@@ -55,13 +55,37 @@ jobs:
             done
             printf '%s' "${out}"
           }
+          # ERE match that fails CLOSED: grep exit 2 (invalid regex) aborts the run instead of reading as "no match"
+          matches() {
+            local rc=0
+            printf '%s\n' "$1" | grep -Eq -- "$2" || rc=$?
+            if (( rc > 1 )); then echo "::error::invalid regex '$2' (grep exit ${rc}); deleting nothing"; exit 1; fi
+            return "${rc}"
+          }
+          # exact line match in a file, also fails closed
+          listed() {
+            local rc=0
+            grep -Fxq -- "$1" "$2" || rc=$?
+            if (( rc > 1 )); then echo "::error::cannot read $2 (grep exit ${rc}); deleting nothing"; exit 1; fi
+            return "${rc}"
+          }
+          # shell-quoted recreate command, safe to paste for any branch name
+          recreate_cmd() { printf 'gh api %q -f %q -f %q' "repos/${REPO}/git/refs" "ref=refs/heads/$1" "sha=$2"; }
+          open_pr_branches() {
+            gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+              --jq '.[] | (select(.head.repo.full_name == env.REPO) | .head.ref), .base.ref' | sort -u
+          }
+
+          # validate both regexes before touching anything
+          matches "" "${PROTECTED_REGEX}" || true
+          [[ -z "${EXTRA_PROTECTED_REGEX}" ]] || matches "" "${EXTRA_PROTECTED_REGEX}" || true
+
           work=$(mktemp -d)
           cutoff=$(( $(date -u +%s) - DAYS * 86400 ))
           default=$(gh api "repos/${REPO}" --jq .default_branch)
 
           # keep: head + base of every open PR from this repo (paginated, so >30 open PRs are all seen)
-          gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
-            --jq '.[] | (select(.head.repo.full_name == env.REPO) | .head.ref), .base.ref' | sort -u > "${work}/keep_pr"
+          open_pr_branches > "${work}/keep_pr"
           # keep: branches with branch protection
           gh api --paginate "repos/${REPO}/branches?protected=true&per_page=100" --jq '.[].name' | sort -u > "${work}/keep_protected"
 
@@ -82,10 +106,10 @@ jobs:
           while IFS=$'\t' read -r name ts day sha; do
             [[ "${name}" == "${default}" ]] && continue
             [[ "${ts}" -ge "${cutoff}" ]] && continue
-            printf '%s\n' "${name}" | grep -Eq -- "${PROTECTED_REGEX}" && continue
-            [[ -n "${EXTRA_PROTECTED_REGEX}" ]] && printf '%s\n' "${name}" | grep -Eq -- "${EXTRA_PROTECTED_REGEX}" && continue
-            grep -Fxq -- "${name}" "${work}/keep_pr" && continue
-            grep -Fxq -- "${name}" "${work}/keep_protected" && continue
+            if matches "${name}" "${PROTECTED_REGEX}"; then continue; fi
+            if [[ -n "${EXTRA_PROTECTED_REGEX}" ]] && matches "${name}" "${EXTRA_PROTECTED_REGEX}"; then continue; fi
+            if listed "${name}" "${work}/keep_pr"; then continue; fi
+            if listed "${name}" "${work}/keep_protected"; then continue; fi
             printf '%s\t%s\t%s\n' "${name}" "${day}" "${sha}" >> "${work}/candidates"
           done < "${work}/branches"
 
@@ -93,8 +117,10 @@ jobs:
           echo "branches: ${total}, open-PR branches kept: $(wc -l < "${work}/keep_pr"), stale (> ${DAYS}d): ${n}, dry_run: ${DRY_RUN}"
           {
             echo "### Stale branches in ${REPO}: ${n} of ${total} (no commit in ${DAYS} days), dry_run=${DRY_RUN}"
-            echo; echo "| branch | last commit | recreate |"; echo "|---|---|---|"
-            while IFS=$'\t' read -r name day sha; do echo "| \`${name}\` | ${day} | \`gh api repos/${REPO}/git/refs -f ref=refs/heads/${name} -f sha=${sha}\` |"; done < "${work}/candidates"
+            echo; echo "Recreate commands (last commit date in the comment). Fenced with ~~~ because git branch names cannot contain '~':"
+            echo '~~~bash'
+            while IFS=$'\t' read -r name day sha; do echo "# ${day}"; recreate_cmd "${name}" "${sha}"; echo; done < "${work}/candidates"
+            echo '~~~'
           } >> "${GITHUB_STEP_SUMMARY}"
 
           if [[ "${n}" -gt "${MAX_DELETE}" ]]; then
@@ -103,13 +129,25 @@ jobs:
           fi
           [[ "${DRY_RUN}" == "true" ]] && { echo "dry run: nothing deleted"; exit 0; }
 
-          failed=0
+          # re-read open PRs right before deleting, so a PR opened during the scan keeps its branch
+          open_pr_branches > "${work}/keep_pr_now"
+          deleted=0; skipped=0; failed=0
           while IFS=$'\t' read -r name day sha; do
             ref=$(urlencode_ref "${name}")
+            if listed "${name}" "${work}/keep_pr_now"; then
+              echo "skip ${name}: open PR appeared since the scan"; skipped=$((skipped + 1)); continue
+            fi
+            # skip if the branch moved since the scan (new push) or cannot be read
+            if ! cur=$(gh api "repos/${REPO}/git/ref/heads/${ref}" --jq .object.sha 2>/dev/null); then
+              echo "skip ${name}: cannot read current ref (already gone?)"; skipped=$((skipped + 1)); continue
+            fi
+            if [[ "${cur}" != "${sha}" ]]; then
+              echo "skip ${name}: moved ${sha:0:10} -> ${cur:0:10} since the scan"; skipped=$((skipped + 1)); continue
+            fi
             if gh api -X DELETE "repos/${REPO}/git/refs/heads/${ref}" --silent; then
-              echo "deleted ${name} (last commit ${day}); recreate: gh api repos/${REPO}/git/refs -f ref=refs/heads/${name} -f sha=${sha}"
+              echo "deleted ${name} (last commit ${day}); recreate: $(recreate_cmd "${name}" "${sha}")"; deleted=$((deleted + 1))
             else
               echo "::warning::could not delete ${name} (ruleset or already gone)"; failed=$((failed + 1))
             fi
           done < "${work}/candidates"
-          echo "deleted $(( n - failed )) of ${n}, failed ${failed}"
+          echo "deleted ${deleted} of ${n}, skipped ${skipped}, failed ${failed}"
