@@ -1,0 +1,115 @@
+# Deletes branches whose last commit is older than `days`. API only: no checkout, no git fetch.
+# Kept: default branch, `protected_regex` + `extra_protected_regex` matches, branch-protected branches,
+# and head OR base branches of open PRs (all open PRs are read, paginated).
+# Each candidate is listed in the job summary with a command to recreate it.
+#
+# Caller (in the repo, on its own GITHUB_TOKEN). The schedule lives in the caller:
+#   on:
+#     schedule: [{cron: '0 20 * * *'}]   # 04:00 SGT
+#     workflow_dispatch:
+#   permissions: {contents: write, pull-requests: read}
+#   jobs:
+#     stale-branches:
+#       uses: OsomePteLtd/actions/.github/workflows/stale-branches.yml@master
+#       with: {days: 30, dry_run: false}
+name: Delete stale branches
+
+on:
+  workflow_call:
+    inputs:
+      days: {"type": "number", "default": 30, "description": "delete branches with no commit in this many days"}
+      dry_run: {"type": "boolean", "default": true, "description": "list only; set false to delete"}
+      protected_regex: {"type": "string", "default": "^(main|master|develop|release/.*|gh-pages|changeset-release/.*|v[0-9]+)$", "description": "ERE of branch names never deleted (org default)"}
+      extra_protected_regex: {"type": "string", "default": "", "description": "repo-specific ERE added to protected_regex, e.g. ^dev-.*$"}
+      max_delete: {"type": "number", "default": 300, "description": "abort (delete nothing) if more candidates than this"}
+      runner: {"type": "string", "default": "arc-runner-light"}
+      timeout_minutes: {"type": "number", "default": 15}
+
+permissions: {}
+
+jobs:
+  delete-stale-branches:
+    name: Delete stale branches
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions: {"contents": "write", "pull-requests": "read"}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      DAYS: ${{ inputs.days }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      PROTECTED_REGEX: ${{ inputs.protected_regex }}
+      EXTRA_PROTECTED_REGEX: ${{ inputs.extra_protected_regex }}
+      MAX_DELETE: ${{ inputs.max_delete }}
+    steps:
+      - name: Find and delete stale branches
+        shell: bash
+        run: |
+          set -euo pipefail
+          # percent-encode a branch name for the URL path, keeping "/" separators
+          urlencode_ref() {
+            local LC_ALL=C s="$1" out="" c i
+            for (( i = 0; i < ${#s}; i++ )); do
+              c="${s:i:1}"
+              case "${c}" in [a-zA-Z0-9._~/-]) out+="${c}" ;; *) out+=$(printf '%%%02X' "$(( $(printf '%d' "'${c}") & 255 ))") ;; esac
+            done
+            printf '%s' "${out}"
+          }
+          work=$(mktemp -d)
+          cutoff=$(( $(date -u +%s) - DAYS * 86400 ))
+          default=$(gh api "repos/${REPO}" --jq .default_branch)
+
+          # keep: head + base of every open PR from this repo (paginated, so >30 open PRs are all seen)
+          gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+            --jq '.[] | (select(.head.repo.full_name == env.REPO) | .head.ref), .base.ref' | sort -u > "${work}/keep_pr"
+          # keep: branches with branch protection
+          gh api --paginate "repos/${REPO}/branches?protected=true&per_page=100" --jq '.[].name' | sort -u > "${work}/keep_protected"
+
+          # all branches: name, last commit epoch, date, sha ($owner/$name are GraphQL variables, not shell)
+          # shellcheck disable=SC2016
+          gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                refs(refPrefix: "refs/heads/", first: 100, after: $endCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { name target { ... on Commit { committedDate oid } } }
+                }
+              }
+            }' --jq '.data.repository.refs.nodes[] | select(.target.committedDate != null)
+                     | [.name, (.target.committedDate | fromdateiso8601 | tostring), .target.committedDate[:10], .target.oid] | @tsv' > "${work}/branches"
+
+          : > "${work}/candidates"
+          while IFS=$'\t' read -r name ts day sha; do
+            [[ "${name}" == "${default}" ]] && continue
+            [[ "${ts}" -ge "${cutoff}" ]] && continue
+            printf '%s\n' "${name}" | grep -Eq -- "${PROTECTED_REGEX}" && continue
+            [[ -n "${EXTRA_PROTECTED_REGEX}" ]] && printf '%s\n' "${name}" | grep -Eq -- "${EXTRA_PROTECTED_REGEX}" && continue
+            grep -Fxq -- "${name}" "${work}/keep_pr" && continue
+            grep -Fxq -- "${name}" "${work}/keep_protected" && continue
+            printf '%s\t%s\t%s\n' "${name}" "${day}" "${sha}" >> "${work}/candidates"
+          done < "${work}/branches"
+
+          total=$(wc -l < "${work}/branches"); n=$(wc -l < "${work}/candidates")
+          echo "branches: ${total}, open-PR branches kept: $(wc -l < "${work}/keep_pr"), stale (> ${DAYS}d): ${n}, dry_run: ${DRY_RUN}"
+          {
+            echo "### Stale branches in ${REPO}: ${n} of ${total} (no commit in ${DAYS} days), dry_run=${DRY_RUN}"
+            echo; echo "| branch | last commit | recreate |"; echo "|---|---|---|"
+            while IFS=$'\t' read -r name day sha; do echo "| \`${name}\` | ${day} | \`gh api repos/${REPO}/git/refs -f ref=refs/heads/${name} -f sha=${sha}\` |"; done < "${work}/candidates"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [[ "${n}" -gt "${MAX_DELETE}" ]]; then
+            echo "::error::${n} candidates > max_delete ${MAX_DELETE}; deleting nothing. Run once with a higher max_delete after reviewing the summary."
+            exit 1
+          fi
+          [[ "${DRY_RUN}" == "true" ]] && { echo "dry run: nothing deleted"; exit 0; }
+
+          failed=0
+          while IFS=$'\t' read -r name day sha; do
+            ref=$(urlencode_ref "${name}")
+            if gh api -X DELETE "repos/${REPO}/git/refs/heads/${ref}" --silent; then
+              echo "deleted ${name} (last commit ${day}); recreate: gh api repos/${REPO}/git/refs -f ref=refs/heads/${name} -f sha=${sha}"
+            else
+              echo "::warning::could not delete ${name} (ruleset or already gone)"; failed=$((failed + 1))
+            fi
+          done < "${work}/candidates"
+          echo "deleted $(( n - failed )) of ${n}, failed ${failed}"
