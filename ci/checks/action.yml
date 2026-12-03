@@ -51,8 +51,17 @@ runs:
         LICENSE=$(aws ssm get-parameter --name '/ServerlessFramework/license' --with-decryption --query 'Parameter.Value' --output text)
         echo "::add-mask::$LICENSE"
         echo "SERVERLESS_LICENSE_KEY=$LICENSE" >> "$GITHUB_ENV"
+    # PF-3593: a draft (prerelease) @osome/@osomepteltd package never satisfies the sdk peer ranges, and
+    # serverless-webpack's nested npm install ignores package.json overrides, so a draft build skips peer checks.
     - name: Build bundle
       if: inputs.build_script != ''
       shell: bash
       env: {"BUILD": "${{ inputs.build_script }}"}
-      run: npm run "$BUILD"
+      run: |
+        if [ -f package-lock.json ] && jq -e '[(.packages // {}) | to_entries[]
+          | select(.key | test("(^|/)node_modules/@osome(pteltd)?/[^/]+$"))
+          | select(.value.version | tostring | test("-"))] | length > 0' package-lock.json > /dev/null; then
+          echo "::notice::Draft packages in package-lock.json, building with NPM_CONFIG_LEGACY_PEER_DEPS=true"
+          export NPM_CONFIG_LEGACY_PEER_DEPS=true
+        fi
+        npm run "$BUILD"
