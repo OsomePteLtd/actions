@@ -113,8 +113,10 @@ runs:
       run: |
         if [ "${{ github.actor }}" = "osome-bot" ]; then
           echo "Workflow triggered from slack reviewer will not set"
+          echo "authorEmail=osome-bot@osome.com" >> $GITHUB_ENV
         else
           echo "reviewer=${{ github.actor }}" >> $GITHUB_ENV
+          echo "authorEmail=${{ github.actor }}@users.noreply.github.com" >> $GITHUB_ENV
         fi
       shell: bash
 
@@ -126,13 +128,12 @@ runs:
         token: ${{ inputs.token }}
         commit-message: Bump package to the latest version
         committer: GitHub <noreply@github.com>
-        author: ${{ github.actor }} <${{ github.actor }}@users.noreply.github.com>
+        author: ${{ github.actor }} <${{ env.authorEmail }}>
         signoff: false
         branch: bump-package
         branch-suffix: random
         base: main
         delete-branch: true
-        reviewers: ${{ env.reviewer }}
         title: 'Bump packages'
         body: |
           Bump packages to the latest version
@@ -178,5 +179,15 @@ runs:
       run: gh pr merge --auto --squash "$PR_URL"
       env:
         PR_URL: ${{ steps.cpr.outputs.pull-request-url }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      shell: bash
+
+    # Requested after approval and auto-merge so a rejected reviewer request cannot block them
+    - name: Request reviewer
+      if: ${{ env.reviewer != '' }}
+      run: gh pr edit "$PR_URL" --add-reviewer "$REVIEWER" || echo "::warning::Could not request review from $REVIEWER"
+      env:
+        PR_URL: ${{ steps.cpr.outputs.pull-request-url }}
+        REVIEWER: ${{ env.reviewer }}
         GITHUB_TOKEN: ${{ inputs.token }}
       shell: bash
