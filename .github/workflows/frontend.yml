@@ -8,6 +8,7 @@
 #     ci:
 #       uses: OsomePteLtd/actions/.github/workflows/frontend.yml@master
 #       with:
+#         dev_role_arn: ${{ vars.CI_ROLE_ARN }}
 #         package_manager: npm          # or yarn
 #         build_script: build
 #         static_check_scripts: |
@@ -91,10 +92,9 @@ on:
         required: false
         default: 'us-east-1'
       dev_role_arn:
-        description: 'IAM role to assume for CI (OIDC)'
+        description: 'OIDC role for CI. No default: public repo.'
         type: string
-        required: false
-        default: 'arn:aws:iam::664258603548:role/github-deployer-nokms'
+        required: true
       # --- Runner tiers (tier by what the job DOES, never by its name) ---
       # Measured Aug 2026 across 4,433 jobs: gates/triggers are seconds -> light;
       # installs + type-checks fit medium; bundlers, jest and browsers need heavy
