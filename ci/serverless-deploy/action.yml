@@ -21,6 +21,28 @@ runs:
         node_version_file: ${{ inputs.node_version_file }}
         github_packages_token: ${{ inputs.github_packages_token }}
         npmjs_token: ${{ inputs.npmjs_token }}
+    # PF-3593: draft (prerelease) @osome/@osomepteltd packages deploy to test-N only. A draft never satisfies the
+    # sdk peer ranges, and serverless-webpack's nested npm install ignores package.json overrides, so test-N skips
+    # peer checks. Exported after npm ci so the root install is unchanged; other stages fail before any deploy.
+    # Lockfile v2/v3 list packages under "packages"; v1 nests them in a "dependencies" tree, with git URLs as versions.
+    - name: Check draft packages
+      shell: bash
+      env: {"STAGE": "${{ inputs.stage }}"}
+      run: |
+        [ -f package-lock.json ] || exit 0
+        drafts=$(jq -r 'def tree: (.dependencies // {}) | to_entries[] | ., (.value | tree);
+          (if .packages then .packages | to_entries[] | select(.key | test("(^|/)node_modules/"))
+            | .key |= sub(".*node_modules/"; "") else tree end)
+          | select(.key | test("^@osome(pteltd)?/[^/]+$"))
+          | select(.value.version | tostring | test("^[0-9]+\\.[0-9]+\\.[0-9]+-"))
+          | "\(.key)@\(.value.version)"' package-lock.json | sort -u)
+        [ -n "$drafts" ] || exit 0
+        if [[ ! "$STAGE" =~ ^test-[1-9][0-9]*$ ]]; then
+          echo "::error::Draft packages deploy to test-N only, not ${STAGE}: ${drafts//$'\n'/, }. Pin released versions."
+          exit 1
+        fi
+        echo "::notice::Deploying draft packages to ${STAGE} with NPM_CONFIG_LEGACY_PEER_DEPS=true: ${drafts//$'\n'/, }"
+        echo "NPM_CONFIG_LEGACY_PEER_DEPS=true" >> "$GITHUB_ENV"
     - name: Serverless license
       shell: bash
       run: |
