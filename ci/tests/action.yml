@@ -6,7 +6,7 @@ inputs:
   pre_test_scripts: {"description": "Whitespace-separated npm scripts run before migrate. '' skips", "default": ""}
   extra_checkout_repo: {"description": "owner/repo checked out before pre_test_scripts. '' skips", "default": ""}
   extra_checkout_ref: {"description": "'' = default branch of extra_checkout_repo", "default": ""}
-  extra_checkout_path: {"description": "Workspace-relative directory for extra_checkout_repo", "default": ".extra-checkout"}
+  extra_checkout_path: {"description": "New workspace subdirectory for extra_checkout_repo (must not exist yet, no symlinks)", "default": ".extra-checkout"}
   extra_checkout_token: {"description": "Read token for extra_checkout_repo (pass a secret); '' = github.token", "default": ""}
   extra_pre_test_scripts: {"description": "npm scripts run in extra_checkout_path after its npm ci. '' skips install and scripts", "default": ""}
   migrate_script: {"description": "'' skips", "default": "db:migrate:test"}
@@ -35,10 +35,8 @@ runs:
       if: inputs.extra_checkout_repo != ''
       shell: bash
       env: {"REPO": "${{ inputs.extra_checkout_repo }}", "DIR": "${{ inputs.extra_checkout_path }}"}
-      run: |
-        [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::extra_checkout_repo must be owner/repo, got '$REPO'"; exit 1; }
-        # a subdirectory of the workspace only: never the caller's own checkout, never outside it
-        [[ "$DIR" =~ ^[A-Za-z0-9_.][A-Za-z0-9_./-]*$ && ! "$DIR" =~ (^|/)\.\.?(/|$) ]] || { echo "::error::extra_checkout_path must be a relative subdirectory, got '$DIR'"; exit 1; }
+      # new workspace subdirectory only: no existing caller files, no symlinked components, never outside
+      run: bash "$GITHUB_ACTION_PATH/extra-checkout-guard.sh" "$REPO" "$DIR"
     - name: Check out ${{ inputs.extra_checkout_repo }}
       if: inputs.extra_checkout_repo != ''
       uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

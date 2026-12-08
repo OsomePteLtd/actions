@@ -44,7 +44,7 @@ on:
       # extra checkout (off by default): another repo the tests need, e.g. skyler reads pablo's DB schema
       extra_checkout_repo: {"type": "string", "default": "", "description": "owner/repo checked out into the tests job before pre_test_scripts; '' = off"}
       extra_checkout_ref: {"type": "string", "default": "", "description": "Ref of extra_checkout_repo; '' = its default branch"}
-      extra_checkout_path: {"type": "string", "default": ".extra-checkout", "description": "Workspace-relative directory for extra_checkout_repo"}
+      extra_checkout_path: {"type": "string", "default": ".extra-checkout", "description": "New workspace subdirectory for extra_checkout_repo (must not exist yet, no symlinks)"}
       extra_pre_test_scripts: {"type": "string", "default": "", "description": "Whitespace-separated npm scripts run inside extra_checkout_path after its npm ci; '' = no install, no scripts"}
       migrate_script: {"type": "string", "default": "db:migrate:test"}
       test_script: {"type": "string", "default": "test:ci"}
