@@ -1,6 +1,8 @@
 # Runs the skeleton against examples/fixture-backend (fixture lands in PR 3).
 # NOTE: backend.yml calls ci/*@master, so a PR here tests the ci/ actions already on master,
 # not the PR's ci/ changes (they apply once merged). Unknown: best way to test unreleased ci/ (see TREE.md).
+# Runners: this repo is public and the org "Default" runner group does not allow public repos,
+# so arc-runner-* jobs here stay queued forever. GitHub-hosted runners are used instead.
 name: Template self-test
 on:
   pull_request:
@@ -8,9 +10,15 @@ on:
 permissions: {}
 jobs:
   ci:
+    # Off until the repo variable SELFTEST_ROLE_ARN and examples/fixture-backend exist: without them every
+    # job fails on "role_arn is empty" and checks/lint run on this repo's own files, not a fixture.
+    if: vars.SELFTEST_ROLE_ARN != ''
     uses: ./.github/workflows/backend.yml
     permissions: {"contents": "read", "id-token": "write", "pull-requests": "read"}
     with:
+      light_runner: ubuntu-latest
+      medium_runner: ubuntu-latest
+      heavy_runner: ubuntu-latest
       static_scripts: lint
       shards: 2
       diff_max_lines: 2000
