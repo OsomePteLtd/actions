@@ -10,6 +10,9 @@ on:
 permissions: {}
 jobs:
   ci:
+    # Off until the repo variable SELFTEST_ROLE_ARN and examples/fixture-backend exist: without them every
+    # job fails on "role_arn is empty" and checks/lint run on this repo's own files, not a fixture.
+    if: vars.SELFTEST_ROLE_ARN != ''
     uses: ./.github/workflows/backend.yml
     permissions: {"contents": "read", "id-token": "write", "pull-requests": "read"}
     with:
