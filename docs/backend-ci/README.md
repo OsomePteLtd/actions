@@ -30,6 +30,7 @@ Default globs (override via `code_globs`, `infra_globs`, `workflows_globs`, `doc
 Unmatched file ⇒ code (fail safe). `src/x.md` matches docs + code ⇒ code.
 
 CD: `deploy-backend.yml`, queued per env (`cancel-in-progress: false`), never cancels.
+CI-only callers (npm packages such as the SDKs) pass `deploy: false`: deploy-trigger never runs, so no deployment record is created on any event, even for a PR with a `deployed to stage` / `deployed to test-N` label. Default `true` keeps today's behaviour.
 Use: copy `examples/shiva.yml`. Required: `ci_role_arn` (variable, no default), `static_scripts`, 4 secrets.
 Caller job grants `contents: read, id-token: write, pull-requests: read`. Required check: `ci / CI status`.
 Versioning: callers use `@master` (no release tags for now), so every merge to master reaches all callers on their next run. Rollback: revert the change on master, or pin the caller to a known-good commit SHA.
