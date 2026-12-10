@@ -29,6 +29,8 @@ Default globs (override via `code_globs`, `infra_globs`, `workflows_globs`, `doc
 - docs: `**/*.md docs/**`
 Unmatched file ⇒ code (fail safe). `src/x.md` matches docs + code ⇒ code.
 
+Draft packages: when `package-lock.json` resolves a prerelease `@osome/*` or `@osomepteltd/*` version (a draft SDK under test), `checks` builds the bundle with `NPM_CONFIG_LEGACY_PEER_DEPS=true`. serverless-webpack's nested `npm install` ignores `package.json` overrides, so the draft would fail the libraries' sdk peer ranges. Other builds are unchanged.
+
 CD: `deploy-backend.yml`, queued per env (`cancel-in-progress: false`), never cancels.
 Use: copy `examples/shiva.yml`. Required: `ci_role_arn` (variable, no default), `static_scripts`, 4 secrets.
 Extra checkout (off by default): `extra_checkout_repo: OsomePteLtd/pablo`, `extra_checkout_ref`, `extra_checkout_path` (a new workspace subdirectory: it must not exist yet and no component may be a symlink, checked by `ci/tests/extra-checkout-guard.sh` before checkout) and secret `EXTRA_CHECKOUT_TOKEN` check out a second repo in each test shard, with `persist-credentials: false`. `extra_pre_test_scripts` then runs `npm ci` and those npm scripts inside it (e.g. its migrations into the shared Postgres), before `pre_test_scripts` and `migrate_script`. That repo's install and scripts run with the job's AWS role and registry tokens, so only point it at a repo of ours.
