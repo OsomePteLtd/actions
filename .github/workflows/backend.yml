@@ -40,6 +40,7 @@ on:
       diff_ignore_globs: {"type": "string", "default": "package-lock.json **/__snapshots__/** **/*.snap", "description": "pathspecs not counted"}
       # tests
       shards: {"type": "number", "default": 1}
+      test_timeout: {"type": "number", "default": 30, "description": "timeout-minutes for each Unit tests shard; raise it for repos with long suites (core)"}
       pre_test_scripts: {"type": "string", "default": "", "description": "Whitespace-separated npm scripts run before migrate (e.g. start dev Vault)"}
       # extra checkout (off by default): another repo the tests need, e.g. skyler reads pablo's DB schema
       extra_checkout_repo: {"type": "string", "default": "", "description": "owner/repo checked out into the tests job before pre_test_scripts; '' = off"}
@@ -154,7 +155,7 @@ jobs:
     needs: [changes, setup]
     if: needs.setup.outputs.run_checks == 'true' && needs.changes.outputs.code == 'true'
     runs-on: ${{ inputs.test_runner || inputs.heavy_runner }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.test_timeout }}
     permissions: {"contents": "read", "id-token": "write"}
     env:
       STAGE: test # SV:133, SC:131
