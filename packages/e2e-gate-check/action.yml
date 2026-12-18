@@ -20,7 +20,7 @@ inputs:
     default: ''
   service:
     required: true
-    description: 'Service key used to look up the snapshot SHA in the board row at versions.<service>, e.g. billy.'
+    description: 'Service key used to form the primary board key <execution_tag>+#<service> and to look up the snapshot SHA at versions.<service>, e.g. billy.'
   deploying_sha:
     required: true
     description: 'SHA being deployed; typically github.sha. Used as the first argument to git merge-base --is-ancestor.'
@@ -334,8 +334,9 @@ runs:
         RAN_AT=$(jq -r '.ranAt // ""' "$SELECTED_PATH")
         PASSED=$(jq -r '.passed // ""' "$SELECTED_PATH")
         FAILED=$(jq -r '.failed // ""' "$SELECTED_PATH")
+        REDS=$(jq -r 'if (.reds | type) == "array" and (.reds | length) > 0 then (.reds | join(", ")) else "" end' "$SELECTED_PATH")
 
-        echo "Board row ${KEY_USED}: state=${STATE} passed=${PASSED} failed=${FAILED} ranAt=${RAN_AT}"
+        echo "Board row ${KEY_USED}: state=${STATE} passed=${PASSED} failed=${FAILED} ranAt=${RAN_AT}${REDS:+ reds=${REDS}}"
 
         if [ "$STATE" != "success" ]; then
           {
@@ -344,6 +345,9 @@ runs:
             echo "- Board key: \`${KEY_USED}\` (tag consulted: \`${TAG_USED}\`)"
             echo "- Row state: \`${STATE}\` (required: \`success\`)"
             echo "- Passed/failed: \`${PASSED}\`/\`${FAILED}\`"
+            if [ -n "$REDS" ]; then
+              echo "- Red domains: \`${REDS}\`"
+            fi
             echo "- Ran at: \`${RAN_AT}\`"
             if [ -n "$RUN_URL" ]; then
               echo "- E2E run: ${RUN_URL}"
