@@ -5,31 +5,22 @@ description: 'Consult the per-tag e2e result board (board.json on the e2e-gate-b
 inputs:
   execution_tag:
     required: true
-    description: 'Execution scope tag, e.g. @e2e. Combined with domain_tag to form the primary board key <execution_tag>+<domain_tag>. Also used for the umbrella fallback key <execution_tag>+umbrella.'
+    description: 'Execution scope tag, e.g. @e2e. Combined with #<service> to form the primary board key <execution_tag>+#<service>. Also used for legacy fallbacks and <execution_tag>+umbrella.'
   domain_tag:
-    required: true
-    description: 'Domain gate tag the caller service is gated on, e.g. @billing. Combined with execution_tag to form the primary board key.'
+    required: false
+    default: ''
+    description: 'Optional legacy domain gate tag (e.g. @billing). Consulted only as a fallback when <execution_tag>+#<service> is not yet on the board; new callers can omit it.'
   anchor_domain_tag:
     description: >-
-      Anchor domain tag of a multi-domain service (PF-3139). Must be the FIRST
-      entry of that service's `domains` list in e2e-testing's
-      .github/gate-services.json; a service registered with a single `domain`
-      leaves this empty.
-
-      When set, the row lookup becomes primary, then
-      <execution_tag>+<anchor_domain_tag>, then <execution_tag>+umbrella. It
-      covers the window between a `domains` registration merging and the next
-      board publish, when the aggregate row <execution_tag>+#<service> does not
-      exist yet and only the whole-fleet umbrella row would answer.
-
-      Empty (the default) skips the middle lookup entirely, so the resolution
-      is the two-key one every caller has today. Unrelated to anchor_ref, which
+      Optional legacy anchor domain tag of a multi-domain service (PF-3139).
+      Consulted after domain_tag only when <execution_tag>+#<service> is not
+      yet on the board; new callers can omit it. Unrelated to anchor_ref, which
       names the git tag pointing at the board commit.
     required: false
     default: ''
   service:
     required: true
-    description: 'Service key used to look up the snapshot SHA in the board row at versions.<service>, e.g. billy.'
+    description: 'Service key used to form the primary board key <execution_tag>+#<service> and to look up the snapshot SHA at versions.<service>, e.g. billy.'
   deploying_sha:
     required: true
     description: 'SHA being deployed; typically github.sha. Used as the first argument to git merge-base --is-ancestor.'
@@ -67,7 +58,7 @@ outputs:
     description: 'Snapshot SHA of the caller service captured at e2e-time, read from the selected board row at versions.<service>.'
     value: ${{ steps.set-outputs.outputs.snapshot_sha }}
   tag_used:
-    description: 'Tag identifier actually consulted: domain_tag value on the primary path, anchor_domain_tag value on the anchor path, or the literal "umbrella" on the umbrella fallback path.'
+    description: 'Tag identifier actually consulted: "#<service>" on the primary path, domain_tag or anchor_domain_tag on a legacy fallback path, or the literal "umbrella" on the umbrella fallback path.'
     value: ${{ steps.set-outputs.outputs.tag_used }}
   gate_decision:
     description: 'One of: pass | fail-state | fail-stale | fail-missing.'
@@ -229,6 +220,7 @@ runs:
       shell: bash
       env:
         INPUT_EXECUTION_TAG: ${{ inputs.execution_tag }}
+        INPUT_SERVICE: ${{ inputs.service }}
         INPUT_DOMAIN_TAG: ${{ inputs.domain_tag }}
         INPUT_ANCHOR_DOMAIN_TAG: ${{ inputs.anchor_domain_tag }}
         E2E_REPO: ${{ inputs.e2e_repo }}
@@ -239,16 +231,19 @@ runs:
         SELECTED_PATH="$RUNNER_TEMP/e2e-gate/selected_row.json"
         TAG_USED_PATH="$RUNNER_TEMP/e2e-gate/tag_used.txt"
         KEY_USED_PATH="$RUNNER_TEMP/e2e-gate/key_used.txt"
-        PRIMARY_KEY="${INPUT_EXECUTION_TAG}+${INPUT_DOMAIN_TAG}"
+        SERVICE_TAG="#${INPUT_SERVICE}"
+        PRIMARY_KEY="${INPUT_EXECUTION_TAG}+${SERVICE_TAG}"
         FALLBACK_KEY="${INPUT_EXECUTION_TAG}+umbrella"
 
-        # The anchor step is opt-in and empty by default, so a caller that passes
-        # nothing keeps the two-key resolution byte for byte: ANCHOR_KEY stays
-        # empty, the middle lookup below is never entered, and the one log line
-        # and the failure summary keep their exact previous wording.
+        DOMAIN_TAG="${INPUT_DOMAIN_TAG:-}"
+        DOMAIN_KEY=""
+        if [ -n "$DOMAIN_TAG" ] && [ "$DOMAIN_TAG" != "$SERVICE_TAG" ]; then
+          DOMAIN_KEY="${INPUT_EXECUTION_TAG}+${DOMAIN_TAG}"
+        fi
+
         ANCHOR_DOMAIN_TAG="${INPUT_ANCHOR_DOMAIN_TAG:-}"
         ANCHOR_KEY=""
-        if [ -n "$ANCHOR_DOMAIN_TAG" ]; then
+        if [ -n "$ANCHOR_DOMAIN_TAG" ] && [ "$ANCHOR_DOMAIN_TAG" != "$SERVICE_TAG" ] && [ "$ANCHOR_DOMAIN_TAG" != "$DOMAIN_TAG" ]; then
           ANCHOR_KEY="${INPUT_EXECUTION_TAG}+${ANCHOR_DOMAIN_TAG}"
         fi
 
@@ -256,32 +251,41 @@ runs:
 
         if [ -n "$ROW" ]; then
           echo "$ROW" > "$SELECTED_PATH"
-          echo "$INPUT_DOMAIN_TAG" > "$TAG_USED_PATH"
+          echo "$SERVICE_TAG" > "$TAG_USED_PATH"
           echo "$PRIMARY_KEY" > "$KEY_USED_PATH"
           echo "Board row found for primary key ${PRIMARY_KEY}"
           exit 0
         fi
 
+        if [ -n "$DOMAIN_KEY" ]; then
+          echo "No board row for primary key ${PRIMARY_KEY}; trying legacy domain key ${DOMAIN_KEY}"
+
+          ROW=$(jq -c --arg k "$DOMAIN_KEY" '.[$k] | select(type == "object")' "$BOARD_PATH")
+
+          if [ -n "$ROW" ]; then
+            echo "$ROW" > "$SELECTED_PATH"
+            echo "$DOMAIN_TAG" > "$TAG_USED_PATH"
+            echo "$DOMAIN_KEY" > "$KEY_USED_PATH"
+            echo "Board row found for legacy domain key ${DOMAIN_KEY}"
+            exit 0
+          fi
+        fi
+
         if [ -n "$ANCHOR_KEY" ]; then
-          echo "No board row for primary key ${PRIMARY_KEY}; trying anchor domain key ${ANCHOR_KEY}"
+          echo "No board row for ${DOMAIN_KEY:-$PRIMARY_KEY}; trying anchor domain key ${ANCHOR_KEY}"
 
           ROW=$(jq -c --arg k "$ANCHOR_KEY" '.[$k] | select(type == "object")' "$BOARD_PATH")
 
           if [ -n "$ROW" ]; then
             echo "$ROW" > "$SELECTED_PATH"
-            # The anchor TAG, not the primary value and not "umbrella": every
-            # summary below prints "tag consulted", and naming the primary there
-            # would claim a row the board does not hold yet.
             echo "$ANCHOR_DOMAIN_TAG" > "$TAG_USED_PATH"
             echo "$ANCHOR_KEY" > "$KEY_USED_PATH"
             echo "Board row found for anchor domain key ${ANCHOR_KEY}"
             exit 0
           fi
-          echo "No board row for anchor domain key ${ANCHOR_KEY}; trying umbrella fallback"
-        else
-          echo "No board row for primary key ${PRIMARY_KEY}; trying umbrella fallback"
         fi
 
+        echo "No service or domain board row found; trying umbrella fallback ${FALLBACK_KEY}"
         ROW=$(jq -c --arg k "$FALLBACK_KEY" '.[$k] | select(type == "object")' "$BOARD_PATH")
 
         if [ -n "$ROW" ]; then
@@ -295,12 +299,15 @@ runs:
             echo ""
             echo "- Anchor SHA: \`${ANCHOR_SHA}\` on \`${E2E_REPO}\`"
             echo "- Primary key: \`${PRIMARY_KEY}\` — not found"
+            if [ -n "$DOMAIN_KEY" ]; then
+              echo "- Legacy domain key: \`${DOMAIN_KEY}\` — not found"
+            fi
             if [ -n "$ANCHOR_KEY" ]; then
               echo "- Anchor domain key: \`${ANCHOR_KEY}\` — not found"
             fi
             echo "- Fallback key: \`${FALLBACK_KEY}\` — not found"
             echo ""
-            echo "The e2e-testing repo has not yet published a board row for this (execution, domain) pair. Re-run e2e with the right tags:"
+            echo "The e2e-testing repo has not yet published a board row for this service. Re-run e2e to populate it:"
             echo ""
             echo '```bash'
             echo "gh workflow run e2e-dispatch.yml -R ${E2E_REPO}"
@@ -327,16 +334,20 @@ runs:
         RAN_AT=$(jq -r '.ranAt // ""' "$SELECTED_PATH")
         PASSED=$(jq -r '.passed // ""' "$SELECTED_PATH")
         FAILED=$(jq -r '.failed // ""' "$SELECTED_PATH")
+        REDS=$(jq -r 'if (.reds | type) == "array" and (.reds | length) > 0 then (.reds | join(", ")) else "" end' "$SELECTED_PATH")
 
-        echo "Board row ${KEY_USED}: state=${STATE} passed=${PASSED} failed=${FAILED} ranAt=${RAN_AT}"
+        echo "Board row ${KEY_USED}: state=${STATE} passed=${PASSED} failed=${FAILED} ranAt=${RAN_AT}${REDS:+ reds=${REDS}}"
 
         if [ "$STATE" != "success" ]; then
           {
-            echo "## ❌ Gate blocked: e2e run for this domain is not green — board state \`${STATE}\` (expected \`success\`)"
+            echo "## ❌ Gate blocked: e2e run for this service is not green — board state \`${STATE}\` (expected \`success\`)"
             echo ""
             echo "- Board key: \`${KEY_USED}\` (tag consulted: \`${TAG_USED}\`)"
             echo "- Row state: \`${STATE}\` (required: \`success\`)"
             echo "- Passed/failed: \`${PASSED}\`/\`${FAILED}\`"
+            if [ -n "$REDS" ]; then
+              echo "- Red domains: \`${REDS}\`"
+            fi
             echo "- Ran at: \`${RAN_AT}\`"
             if [ -n "$RUN_URL" ]; then
               echo "- E2E run: ${RUN_URL}"
@@ -572,7 +583,7 @@ runs:
       env:
         LOG_GROUP: ${{ inputs.telemetry_log_group }}
         SERVICE: ${{ inputs.service }}
-        DOMAIN: ${{ inputs.domain_tag }}
+        DOMAIN: "#${{ inputs.service }}"
         GATE_MODE: ${{ inputs.gate_mode }}
         DEPLOYING_SHA: ${{ inputs.deploying_sha }}
         CREDS: ${{ steps.gate-telemetry-aws.outcome }}
@@ -581,10 +592,9 @@ runs:
         # from disk would silently always be empty.
         DECISION: ${{ steps.set-outputs.outputs.gate_decision }}
         SNAPSHOT: ${{ steps.set-outputs.outputs.snapshot_sha }}
-        # `domain` above is what the caller ASKED for; this is what ANSWERED.
-        # They differ whenever the primary row was missing, so without it a
-        # verdict read off the anchor row (or the umbrella) is indistinguishable
-        # on the dashboard from one read off the service's own row.
+        # `domain` above is the primary service row (`#<service>`); this is what
+        # ANSWERED. They differ whenever the primary row was missing and a legacy
+        # domain, anchor, or umbrella row answered instead.
         TAG_USED: ${{ steps.set-outputs.outputs.tag_used }}
         DEPLOYMENT_ID: ${{ github.event.deployment.id }}
       run: |

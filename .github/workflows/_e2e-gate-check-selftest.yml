@@ -1,0 +1,125 @@
+# Unit tests + end-to-end runs of packages/e2e-gate-check against a stub `gh`
+# binary (serves canned board.json responses), so no GitHub API or AWS access is needed.
+name: e2e-gate-check self-test
+on:
+  pull_request:
+    paths: ['packages/e2e-gate-check/**', '.github/workflows/_e2e-gate-check-selftest.yml']
+permissions: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {"contents": "read"}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {"persist-credentials": false}
+
+      - name: Unit tests
+        run: |
+          shellcheck packages/e2e-gate-check/test.sh
+          bash packages/e2e-gate-check/test.sh
+
+      - name: Install stub gh
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/gh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          case "$*" in
+            *git/ref/tags/*)
+              printf '{"object":{"type":"commit","sha":"1111111111111111111111111111111111111111"}}\n'
+              ;;
+            *contents/board.json*)
+              cat "$FAKE_BOARD"
+              ;;
+            *)
+              echo "unexpected gh call: $*" >&2
+              exit 1
+              ;;
+          esac
+          EOF
+          chmod +x "$RUNNER_TEMP/bin/gh"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Seed primary board
+        run: |
+          SHA=$(git rev-parse HEAD)
+          jq -cn --arg sha "$SHA" '{
+            "@e2e+#billy": {state: "success", passed: 10, failed: 0, ranAt: "2026-12-18T00:00:00Z", versions: {billy: $sha}},
+            "@e2e+@billing": {state: "success", passed: 10, failed: 0, ranAt: "2026-12-18T00:00:00Z", versions: {billy: $sha}}
+          }' > "$RUNNER_TEMP/board.json"
+          echo "FAKE_BOARD=$RUNNER_TEMP/board.json" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$SHA" >> "$GITHUB_ENV"
+
+      - name: 'primary: resolves #<service> with domain_tag omitted'
+        id: primary
+        uses: ./packages/e2e-gate-check
+        with:
+          execution_tag: '@e2e'
+          service: billy
+          deploying_sha: ${{ env.HEAD_SHA }}
+          token: dummy-token
+          telemetry_log_group: ''
+
+      - name: Assert primary
+        env:
+          TAG_USED: ${{ steps.primary.outputs.tag_used }}
+          DECISION: ${{ steps.primary.outputs.gate_decision }}
+          SNAPSHOT: ${{ steps.primary.outputs.snapshot_sha }}
+        run: |
+          set -x
+          [ "$TAG_USED" = "#billy" ]
+          [ "$DECISION" = "pass" ]
+          [ "$SNAPSHOT" = "$HEAD_SHA" ]
+
+      - name: Seed legacy-only board
+        run: |
+          jq -cn --arg sha "$HEAD_SHA" '{
+            "@e2e+@billing": {state: "success", passed: 10, failed: 0, ranAt: "2026-12-18T00:00:00Z", versions: {billy: $sha}}
+          }' > "$RUNNER_TEMP/board.json"
+
+      - name: 'legacy fallback: resolves domain_tag when #<service> is absent'
+        id: legacy
+        uses: ./packages/e2e-gate-check
+        with:
+          execution_tag: '@e2e'
+          service: billy
+          domain_tag: '@billing'
+          deploying_sha: ${{ env.HEAD_SHA }}
+          token: dummy-token
+          telemetry_log_group: ''
+
+      - name: Assert legacy fallback
+        env:
+          TAG_USED: ${{ steps.legacy.outputs.tag_used }}
+          DECISION: ${{ steps.legacy.outputs.gate_decision }}
+        run: |
+          set -x
+          [ "$TAG_USED" = "@billing" ]
+          [ "$DECISION" = "pass" ]
+
+      - name: Seed red folded board
+        run: |
+          jq -cn --arg sha "$HEAD_SHA" '{
+            "@e2e+#billy": {state: "failure", passed: 10, failed: 0, reds: ["@billing (other commit)"], ranAt: "2026-12-18T00:00:00Z", versions: {billy: $sha}}
+          }' > "$RUNNER_TEMP/board.json"
+
+      - name: 'report mode: records fail-state on red folded row without failing step'
+        id: red-report
+        uses: ./packages/e2e-gate-check
+        with:
+          execution_tag: '@e2e'
+          service: billy
+          deploying_sha: ${{ env.HEAD_SHA }}
+          token: dummy-token
+          gate_mode: report
+          telemetry_log_group: ''
+
+      - name: Assert report mode
+        env:
+          TAG_USED: ${{ steps.red-report.outputs.tag_used }}
+          DECISION: ${{ steps.red-report.outputs.gate_decision }}
+        run: |
+          set -x
+          [ "$TAG_USED" = "#billy" ]
+          [ "$DECISION" = "fail-state" ]
