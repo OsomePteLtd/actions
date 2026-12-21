@@ -29,6 +29,8 @@ Default globs (override via `code_globs`, `infra_globs`, `workflows_globs`, `doc
 - docs: `**/*.md docs/**`
 Unmatched file ⇒ code (fail safe). `src/x.md` matches docs + code ⇒ code.
 
+Draft packages: when `package-lock.json` resolves a prerelease `@osome/*` or `@osomepteltd/*` version (a draft SDK under test), `checks` builds the bundle with `NPM_CONFIG_LEGACY_PEER_DEPS=true`. serverless-webpack's nested `npm install` ignores `package.json` overrides, so the draft would fail the libraries' sdk peer ranges. Other builds are unchanged.
+
 CD: `deploy-backend.yml`, queued per env (`cancel-in-progress: false`), never cancels.
 CI-only callers (npm packages such as the SDKs) pass `deploy: false`: deploy-trigger never runs, so no deployment record is created on any event, even for a PR with a `deployed to stage` / `deployed to test-N` label. Default `true` keeps today's behaviour.
 Use: copy `examples/shiva.yml`. Required: `ci_role_arn` (variable, no default), `static_scripts`, 4 secrets.
